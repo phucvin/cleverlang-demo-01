@@ -1,0 +1,967 @@
+// CLVR ARENA — Deterministic Verified Top-Down Arena Shooter Core
+// Compiles to Wasm via `clever wasm src/game.clvr -o web/game.wasm --direct`
+// Fallback C11 backend via `clever wasm-c src/game.clvr -o build/game.c`
+//
+// Shared Linear Memory Layout: Array<I32, 1600> (6,400 bytes)
+//   0..15     : Header (tick, mode, player_count, rng, wave, wave_timer,
+//                       enemies_to_spawn, match_over, winner_id, team_score,
+//                       event_count, state_hash, match_ticks, pvp_target, ...)
+//   16..79    : 4 Players x 16 I32 words
+//   80..111   : 4 Inputs  x  8 I32 words
+//   112..751  : 80 Bullets x 8 I32 words
+//   752..1071 : 40 Enemies x 8 I32 words
+//   1072..1135: 16 Pickups x 4 I32 words
+//   1136..1263: 32 Events  x 4 I32 words
+//   1264..1311: 12 Obstacles x 4 I32 words (1260 = obstacle_count)
+
+// Fixed-point Q16.16 scale
+const FP: I32 = 65536
+const ARENA_W_PX: I32 = 960
+const ARENA_H_PX: I32 = 640
+const ARENA_W: I32 = 62914560   // 960 * 65536
+const ARENA_H: I32 = 41943040   // 640 * 65536
+
+const PLAYER_RADIUS_PX: I32 = 16
+const ENEMY_RADIUS_PX: I32 = 15
+const BULLET_RADIUS_PX: I32 = 5
+const PICKUP_RADIUS_PX: I32 = 14
+
+const MAX_PLAYERS: U64 = 4u64
+const MAX_BULLETS: U64 = 80u64
+const MAX_ENEMIES: U64 = 40u64
+const MAX_PICKUPS: U64 = 16u64
+
+const MAX_HP: I32 = 100
+const PVP_TARGET_KILLS: I32 = 10
+
+// Header offsets
+const H_TICK: U64 = 0u64
+const H_MODE: U64 = 1u64
+const H_PLAYER_COUNT: U64 = 2u64
+const H_RNG: U64 = 3u64
+const H_WAVE: U64 = 4u64
+const H_WAVE_TIMER: U64 = 5u64
+const H_ENEMIES_LEFT: U64 = 6u64
+const H_MATCH_OVER: U64 = 7u64
+const H_WINNER_ID: U64 = 8u64
+const H_TEAM_SCORE: U64 = 9u64
+const H_EVENT_COUNT: U64 = 10u64
+const H_STATE_HASH: U64 = 11u64
+const H_MATCH_TICKS: U64 = 12u64
+const H_PVP_TARGET: U64 = 13u64
+
+// Section base offsets
+const PLAYERS_BASE: U64 = 16u64
+const PLAYER_STRIDE: U64 = 16u64
+
+const INPUTS_BASE: U64 = 80u64
+const INPUT_STRIDE: U64 = 8u64
+
+const BULLETS_BASE: U64 = 112u64
+const BULLET_STRIDE: U64 = 8u64
+
+const ENEMIES_BASE: U64 = 752u64
+const ENEMY_STRIDE: U64 = 8u64
+
+const PICKUPS_BASE: U64 = 1072u64
+const PICKUP_STRIDE: U64 = 4u64
+
+const EVENTS_BASE: U64 = 1136u64
+const EVENT_STRIDE: U64 = 4u64
+
+const OBSTACLE_COUNT_OFF: U64 = 1260u64
+const OBSTACLES_BASE: U64 = 1264u64
+const OBSTACLE_STRIDE: U64 = 4u64
+
+// Player field offsets
+const P_ACTIVE: U64 = 0u64
+const P_ALIVE: U64 = 1u64
+const P_X: U64 = 2u64
+const P_Y: U64 = 3u64
+const P_VX: U64 = 4u64
+const P_VY: U64 = 5u64
+const P_AIM_DX: U64 = 6u64
+const P_AIM_DY: U64 = 7u64
+const P_HP: U64 = 8u64
+const P_FIRE_CD: U64 = 9u64
+const P_DASH_CD: U64 = 10u64
+const P_DASH_TIMER: U64 = 11u64
+const P_RESPAWN: U64 = 12u64
+const P_INVULN: U64 = 13u64
+const P_KILLS: U64 = 14u64
+const P_DEATHS: U64 = 15u64
+
+// Input field offsets
+const IN_KEYS: U64 = 0u64
+const IN_AIM_X: U64 = 1u64
+const IN_AIM_Y: U64 = 2u64
+
+// Bullet field offsets
+const B_ACTIVE: U64 = 0u64
+const B_OWNER: U64 = 1u64
+const B_X: U64 = 2u64
+const B_Y: U64 = 3u64
+const B_VX: U64 = 4u64
+const B_VY: U64 = 5u64
+const B_TTL: U64 = 6u64
+const B_DMG: U64 = 7u64
+
+// Enemy field offsets
+const E_ACTIVE: U64 = 0u64
+const E_KIND: U64 = 1u64
+const E_X: U64 = 2u64
+const E_Y: U64 = 3u64
+const E_VX: U64 = 4u64
+const E_VY: U64 = 5u64
+const E_HP: U64 = 6u64
+const E_CD: U64 = 7u64
+
+// Pickup field offsets
+const K_ACTIVE: U64 = 0u64
+const K_KIND: U64 = 1u64
+const K_X: U64 = 2u64
+const K_Y: U64 = 3u64
+
+// Event kinds
+const EV_SHOOT: I32 = 1
+const EV_HIT: I32 = 2
+const EV_KILL: I32 = 3
+const EV_DASH: I32 = 4
+const EV_PICKUP: I32 = 5
+const EV_WAVE: I32 = 6
+const EV_ENEMY_SHOOT: I32 = 7
+const EV_MATCH_OVER: I32 = 8
+
+// ---------------------------------------------------------------------------
+// Pure Verified Primitives
+// ---------------------------------------------------------------------------
+
+fun clamp_i32(v: I32, lo: I32, hi: I32): I32 =
+  if (v < lo) { lo } else if (v > hi) { hi } else { v }
+
+fun apply_damage(hp: I32, dmg: I32): I32 {
+  if (hp <= 0 || dmg <= 0) {
+    if (hp < 0) { 0 } else { hp }
+  } else if (dmg >= hp) {
+    0
+  } else {
+    hp - dmg
+  }
+}
+
+fun apply_heal(hp: I32, amt: I32, max_hp: I32): I32 {
+  if (max_hp <= 0) { return 0 }
+  val base = clamp_i32(hp, 0, max_hp)
+  if (amt <= 0) { return base }
+  val room = max_hp - base
+  if (amt >= room) { max_hp } else { base + amt }
+}
+
+fun xorshift32(seed: U32): U32 {
+  var x = if (seed == 0u32) { 2463534242u32 } else { seed }
+  x = x ^ (x << 13u32)
+  x = x ^ (x >> 17u32)
+  x = x ^ (x << 5u32)
+  if (x == 0u32) { 2463534242u32 } else { x }
+}
+
+fun next_rng(s: &mut Array<I32, 1600>): U32 {
+  val cur = s[H_RNG].truncU32()
+  val nxt = xorshift32(cur)
+  s[H_RNG] = nxt.truncI32()
+  nxt
+}
+
+// Exact integer square root for U64 (deterministic, no floats)
+fun isqrt64(n: U64): U64 {
+  if (n == 0u64) { return 0u64 }
+  var x = n
+  var y = (x + 1u64) / 2u64
+  var iter = 0u64
+  while (y < x && iter < 64u64) decreases (64u64 - iter) {
+    x = y
+    y = (x + n / x) / 2u64
+    iter = iter + 1u64
+  }
+  x
+}
+
+// ---------------------------------------------------------------------------
+// Events & Geometry Helpers
+// ---------------------------------------------------------------------------
+
+fun emit_event(s: &mut Array<I32, 1600>, kind: I32, x_px: I32, y_px: I32, arg: I32) {
+  val cnt = s[H_EVENT_COUNT]
+  if (cnt >= 0 && cnt < 32) {
+    val off = EVENTS_BASE + cnt.truncU32().toU64() * EVENT_STRIDE
+    s[off + 0u64] = kind
+    s[off + 1u64] = x_px
+    s[off + 2u64] = y_px
+    s[off + 3u64] = arg
+    s[H_EVENT_COUNT] = cnt + 1
+  }
+}
+
+fun set_obstacle(s: &mut Array<I32, 1600>, idx: U64, x: I32, y: I32, w: I32, h: I32) {
+  val off = OBSTACLES_BASE + idx * OBSTACLE_STRIDE
+  s[off + 0u64] = x
+  s[off + 1u64] = y
+  s[off + 2u64] = w
+  s[off + 3u64] = h
+}
+
+fun point_in_obstacles(s: &Array<I32, 1600>, x_px: I32, y_px: I32, pad: I32): Bool {
+  val count = clamp_i32(s[OBSTACLE_COUNT_OFF], 0, 6).truncU32().toU64()
+  for (i in 0u64 until count) {
+    val off = OBSTACLES_BASE + i * OBSTACLE_STRIDE
+    val ox = s[off + 0u64] - pad
+    val oy = s[off + 1u64] - pad
+    val ow = s[off + 2u64] + pad * 2
+    val oh = s[off + 3u64] + pad * 2
+    if (x_px >= ox && x_px <= ox + ow && y_px >= oy && y_px <= oy + oh) {
+      return true
+    }
+  }
+  false
+}
+
+fun resolve_circle_obstacles(
+  s: &Array<I32, 1600>,
+  x_fp: I32,
+  y_fp: I32,
+  radius_px: I32
+): U64 {
+  // Returns packed (x_fp << 32) | (y_fp & 0xFFFFFFFF)
+  var cx = clamp_i32(x_fp, radius_px * FP, ARENA_W - radius_px * FP)
+  var cy = clamp_i32(y_fp, radius_px * FP, ARENA_H - radius_px * FP)
+  val count = clamp_i32(s[OBSTACLE_COUNT_OFF], 0, 6).truncU32().toU64()
+  for (i in 0u64 until count) {
+    val off = OBSTACLES_BASE + i * OBSTACLE_STRIDE
+    val ox = s[off + 0u64] * FP
+    val oy = s[off + 1u64] * FP
+    val ox2 = (s[off + 0u64] + s[off + 2u64]) * FP
+    val oy2 = (s[off + 1u64] + s[off + 3u64]) * FP
+    val r_fp = radius_px * FP
+
+    val closest_x = clamp_i32(cx, ox, ox2)
+    val closest_y = clamp_i32(cy, oy, oy2)
+    val dx = (cx - closest_x) / 256
+    val dy = (cy - closest_y) / 256
+    val dist2 = dx.toI64() * dx.toI64() + dy.toI64() * dy.toI64()
+    val r_sub = (r_fp / 256).toI64()
+    if (dist2 < r_sub * r_sub) {
+      if (dist2 == 0i64) {
+        val dl = cx - ox
+        val dr = ox2 - cx
+        val dt = cy - oy
+        val db = oy2 - cy
+        if (dl <= dr && dl <= dt && dl <= db) {
+          cx = ox - r_fp
+        } else if (dr <= dt && dr <= db) {
+          cx = ox2 + r_fp
+        } else if (dt <= db) {
+          cy = oy - r_fp
+        } else {
+          cy = oy2 + r_fp
+        }
+      } else {
+        val dist = isqrt64(dist2.truncU64()).truncI64()
+        if (dist > 0i64) {
+          val push = (r_sub - dist) * 256i64
+          cx = cx +% ((dx.toI64() * push) / dist).truncI32()
+          cy = cy +% ((dy.toI64() * push) / dist).truncI32()
+        }
+      }
+    }
+  }
+  cx = clamp_i32(cx, radius_px * FP, ARENA_W - radius_px * FP)
+  cy = clamp_i32(cy, radius_px * FP, ARENA_H - radius_px * FP)
+  (cx.truncU32().toU64() << 32u64) | cy.truncU32().toU64()
+}
+
+// ---------------------------------------------------------------------------
+// Spawning Helpers
+// ---------------------------------------------------------------------------
+
+fun spawn_player(s: &mut Array<I32, 1600>, p: U64) {
+  val base = PLAYERS_BASE + p * PLAYER_STRIDE
+  var sx: I32 = 120 * FP
+  var sy: I32 = 120 * FP
+  if (p == 1u64) {
+    sx = (ARENA_W_PX - 120) * FP
+    sy = (ARENA_H_PX - 120) * FP
+  } else if (p == 2u64) {
+    sx = (ARENA_W_PX - 120) * FP
+    sy = 120 * FP
+  } else if (p == 3u64) {
+    sx = 120 * FP
+    sy = (ARENA_H_PX - 120) * FP
+  }
+  s[base + P_ACTIVE] = 1
+  s[base + P_ALIVE] = 1
+  s[base + P_X] = sx
+  s[base + P_Y] = sy
+  s[base + P_VX] = 0
+  s[base + P_VY] = 0
+  s[base + P_AIM_DX] = FP
+  s[base + P_AIM_DY] = 0
+  s[base + P_HP] = MAX_HP
+  s[base + P_FIRE_CD] = 0
+  s[base + P_DASH_CD] = 0
+  s[base + P_DASH_TIMER] = 0
+  s[base + P_RESPAWN] = 0
+  s[base + P_INVULN] = 90
+}
+
+fun spawn_bullet(
+  s: &mut Array<I32, 1600>,
+  owner: I32,
+  x_fp: I32,
+  y_fp: I32,
+  vx_fp: I32,
+  vy_fp: I32,
+  ttl: I32,
+  dmg: I32
+) {
+  for (i in 0u64 until MAX_BULLETS) {
+    val off = BULLETS_BASE + i * BULLET_STRIDE
+    if (s[off + B_ACTIVE] == 0) {
+      s[off + B_ACTIVE] = 1
+      s[off + B_OWNER] = owner
+      s[off + B_X] = x_fp
+      s[off + B_Y] = y_fp
+      s[off + B_VX] = vx_fp
+      s[off + B_VY] = vy_fp
+      s[off + B_TTL] = ttl
+      s[off + B_DMG] = dmg
+      return
+    }
+  }
+}
+
+fun spawn_pickup(s: &mut Array<I32, 1600>, kind: I32, x_fp: I32, y_fp: I32) {
+  for (i in 0u64 until MAX_PICKUPS) {
+    val off = PICKUPS_BASE + i * PICKUP_STRIDE
+    if (s[off + K_ACTIVE] == 0) {
+      s[off + K_ACTIVE] = 1
+      s[off + K_KIND] = kind
+      s[off + K_X] = clamp_i32(x_fp, 48 * FP, ARENA_W - 48 * FP)
+      s[off + K_Y] = clamp_i32(y_fp, 48 * FP, ARENA_H - 48 * FP)
+      return
+    }
+  }
+}
+
+fun spawn_enemy(s: &mut Array<I32, 1600>, wave: I32) {
+  for (i in 0u64 until MAX_ENEMIES) {
+    val off = ENEMIES_BASE + i * ENEMY_STRIDE
+    if (s[off + E_ACTIVE] == 0) {
+      val r1 = next_rng(s)
+      val r2 = next_rng(s)
+      val edge = r1 % 4u32
+      var sx: I32 = 40
+      var sy: I32 = 40
+      if (edge == 0u32) {
+        sx = 40 + (r2 % 880u32).truncI32()
+        sy = 32
+      } else if (edge == 1u32) {
+        sx = 40 + (r2 % 880u32).truncI32()
+        sy = ARENA_H_PX - 32
+      } else if (edge == 2u32) {
+        sx = 32
+        sy = 40 + (r2 % 560u32).truncI32()
+      } else {
+        sx = ARENA_W_PX - 32
+        sy = 40 + (r2 % 560u32).truncI32()
+      }
+      val r3 = next_rng(s) % 100u32
+      var kind: I32 = 0 // Rusher
+      var hp: I32 = 35 + wave * 6
+      if (wave >= 2 && r3 >= 60u32 && r3 < 88u32) {
+        kind = 1 // Shooter
+        hp = 45 + wave * 8
+      } else if (wave >= 3 && r3 >= 88u32) {
+        kind = 2 // Tank
+        hp = 90 + wave * 15
+      }
+      s[off + E_ACTIVE] = 1
+      s[off + E_KIND] = kind
+      s[off + E_X] = sx * FP
+      s[off + E_Y] = sy * FP
+      s[off + E_VX] = 0
+      s[off + E_VY] = 0
+      s[off + E_HP] = hp
+      s[off + E_CD] = 45 + (r1 % 45u32).truncI32()
+      return
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic State Hash (FNV-1a 32-bit over canonical simulation state)
+// ---------------------------------------------------------------------------
+
+export fun state_hash(s: &Array<I32, 1600>): U32 {
+  var h: U32 = 2166136261u32
+  for (i in 0u64 until 10u64) {
+    h = (h ^ s[i].truncU32()) *% 16777619u32
+  }
+  for (i in PLAYERS_BASE until INPUTS_BASE) {
+    h = (h ^ s[i].truncU32()) *% 16777619u32
+  }
+  for (i in BULLETS_BASE until EVENTS_BASE) {
+    h = (h ^ s[i].truncU32()) *% 16777619u32
+  }
+  h
+}
+
+// ---------------------------------------------------------------------------
+// Public Wasm API
+// ---------------------------------------------------------------------------
+
+export fun init_game(
+  s: &mut Array<I32, 1600>,
+  seed: U32,
+  mode: I32,
+  player_count: I32
+) {
+  for (i in 0u64 until 1600u64) {
+    s[i] = 0
+  }
+  val clamped_mode: I32 = if (mode == 1) { 1 } else { 0 }
+  val clamped_pc: I32 = clamp_i32(player_count, 1, 4)
+
+  s[H_TICK] = 0
+  s[H_MODE] = clamped_mode
+  s[H_PLAYER_COUNT] = clamped_pc
+  s[H_RNG] = xorshift32(seed).truncI32()
+  s[H_WAVE] = 1
+  s[H_WAVE_TIMER] = 60
+  s[H_ENEMIES_LEFT] = if (clamped_mode == 1) { 5 + clamped_pc * 2 } else { 0 }
+  s[H_MATCH_OVER] = 0
+  s[H_WINNER_ID] = -1
+  s[H_TEAM_SCORE] = 0
+  s[H_EVENT_COUNT] = 0
+  s[H_MATCH_TICKS] = 0
+  s[H_PVP_TARGET] = PVP_TARGET_KILLS
+
+  // Symmetric cover pillars (6 obstacles)
+  s[OBSTACLE_COUNT_OFF] = 6
+  set_obstacle(s, 0u64, 240, 160, 76, 76)
+  set_obstacle(s, 1u64, 644, 160, 76, 76)
+  set_obstacle(s, 2u64, 240, 404, 76, 76)
+  set_obstacle(s, 3u64, 644, 404, 76, 76)
+  set_obstacle(s, 4u64, 448, 252, 64, 136)
+  set_obstacle(s, 5u64, 412, 288, 136, 64)
+
+  // Spawn players
+  for (p in 0u64 until clamped_pc.truncU32().toU64()) {
+    spawn_player(s, p)
+    val in_off = INPUTS_BASE + p * INPUT_STRIDE
+    s[in_off + IN_KEYS] = 0
+    s[in_off + IN_AIM_X] = ARENA_W_PX / 2
+    s[in_off + IN_AIM_Y] = ARENA_H_PX / 2
+  }
+
+  // Initial medkit pickups on flanks
+  spawn_pickup(s, 0, 480 * FP, 76 * FP)
+  spawn_pickup(s, 0, 480 * FP, (ARENA_H_PX - 76) * FP)
+
+  s[H_STATE_HASH] = state_hash(s).truncI32()
+}
+
+export fun set_input(
+  s: &mut Array<I32, 1600>,
+  player_id: I32,
+  keys: I32,
+  aim_x_px: I32,
+  aim_y_px: I32
+) {
+  if (player_id < 0 || player_id >= 4) { return }
+  val off = INPUTS_BASE + player_id.truncU32().toU64() * INPUT_STRIDE
+  s[off + IN_KEYS] = keys
+  s[off + IN_AIM_X] = clamp_i32(aim_x_px, 0, ARENA_W_PX)
+  s[off + IN_AIM_Y] = clamp_i32(aim_y_px, 0, ARENA_H_PX)
+}
+
+fun step_one_player(s: &mut Array<I32, 1600>, p: U64, mode: I32) {
+  val base = PLAYERS_BASE + p * PLAYER_STRIDE
+  if (s[base + P_ACTIVE] == 0) { return }
+
+  if (s[base + P_ALIVE] == 0) {
+    val rt = s[base + P_RESPAWN]
+    if (rt > 0) {
+      s[base + P_RESPAWN] = rt - 1
+      if (rt - 1 == 0 && mode == 0) {
+        val kills = s[base + P_KILLS]
+        val deaths = s[base + P_DEATHS]
+        spawn_player(s, p)
+        s[base + P_KILLS] = kills
+        s[base + P_DEATHS] = deaths
+      }
+    }
+    return
+  }
+
+  if (s[base + P_FIRE_CD] > 0) { s[base + P_FIRE_CD] = s[base + P_FIRE_CD] - 1 }
+  if (s[base + P_DASH_CD] > 0) { s[base + P_DASH_CD] = s[base + P_DASH_CD] - 1 }
+  if (s[base + P_INVULN] > 0) { s[base + P_INVULN] = s[base + P_INVULN] - 1 }
+
+  val in_off = INPUTS_BASE + p * INPUT_STRIDE
+  val keys = s[in_off + IN_KEYS]
+  val aim_x = s[in_off + IN_AIM_X] * FP
+  val aim_y = s[in_off + IN_AIM_Y] * FP
+
+  val px = s[base + P_X]
+  val py = s[base + P_Y]
+
+  // Aim direction vector (Q16.16)
+  val adx = (aim_x - px) / 256
+  val ady = (aim_y - py) / 256
+  val adist2 = adx.toI64() * adx.toI64() + ady.toI64() * ady.toI64()
+  if (adist2 > 0i64) {
+    val adist = isqrt64(adist2.truncU64()).truncI64()
+    if (adist > 0i64) {
+      s[base + P_AIM_DX] = ((adx.toI64() * FP.toI64()) / adist).truncI32()
+      s[base + P_AIM_DY] = ((ady.toI64() * FP.toI64()) / adist).truncI32()
+    }
+  }
+
+  // Movement vector
+  var mx: I32 = 0
+  var my: I32 = 0
+  if ((keys & 1) != 0) { my = my - 1 }
+  if ((keys & 2) != 0) { my = my + 1 }
+  if ((keys & 4) != 0) { mx = mx - 1 }
+  if ((keys & 8) != 0) { mx = mx + 1 }
+
+  // Dash trigger
+  if ((keys & 32) != 0 && s[base + P_DASH_CD] == 0) {
+    s[base + P_DASH_TIMER] = 8
+    s[base + P_DASH_CD] = 55
+    s[base + P_INVULN] = 10
+    emit_event(s, EV_DASH, px / FP, py / FP, p.truncI32())
+  }
+
+  val is_dashing = s[base + P_DASH_TIMER] > 0
+  if (is_dashing) {
+    s[base + P_DASH_TIMER] = s[base + P_DASH_TIMER] - 1
+  }
+
+  val speed: I32 = if (is_dashing) { 10 * FP } else { 4 * FP + 16384 }
+  var vx: I32 = 0
+  var vy: I32 = 0
+  if (mx != 0 && my != 0) {
+    val diag = ((speed.toI64() * 46341i64) / 65536i64).truncI32()
+    vx = mx * diag
+    vy = my * diag
+  } else if (mx != 0 || my != 0) {
+    vx = mx * speed
+    vy = my * speed
+  } else if (is_dashing) {
+    vx = ((s[base + P_AIM_DX].toI64() * speed.toI64()) / FP.toI64()).truncI32()
+    vy = ((s[base + P_AIM_DY].toI64() * speed.toI64()) / FP.toI64()).truncI32()
+  }
+
+  val packed = resolve_circle_obstacles(s, px +% vx, py +% vy, PLAYER_RADIUS_PX)
+  val nx = ((packed >> 32u64) & 4294967295u64).truncI32()
+  val ny = (packed & 4294967295u64).truncI32()
+  s[base + P_X] = nx
+  s[base + P_Y] = ny
+  s[base + P_VX] = vx
+  s[base + P_VY] = vy
+
+  // Shooting
+  if ((keys & 16) != 0 && s[base + P_FIRE_CD] == 0) {
+    val bspeed: I32 = 11 * FP
+    val bvx = ((s[base + P_AIM_DX].toI64() * bspeed.toI64()) / FP.toI64()).truncI32()
+    val bvy = ((s[base + P_AIM_DY].toI64() * bspeed.toI64()) / FP.toI64()).truncI32()
+    val muz_x = nx +% (s[base + P_AIM_DX].toI64() * 20i64).truncI32()
+    val muz_y = ny +% (s[base + P_AIM_DY].toI64() * 20i64).truncI32()
+    spawn_bullet(s, p.truncI32(), muz_x, muz_y, bvx, bvy, 75, 22)
+    s[base + P_FIRE_CD] = 9
+    emit_event(s, EV_SHOOT, muz_x / FP, muz_y / FP, p.truncI32())
+  }
+
+  // Pickups collection
+  for (k in 0u64 until MAX_PICKUPS) {
+    val koff = PICKUPS_BASE + k * PICKUP_STRIDE
+    if (s[koff + K_ACTIVE] == 1) {
+      val dx = (nx - s[koff + K_X]) / FP
+      val dy = (ny - s[koff + K_Y]) / FP
+      val rsum = PLAYER_RADIUS_PX + PICKUP_RADIUS_PX
+      if (dx * dx + dy * dy <= rsum * rsum) {
+        if (s[koff + K_KIND] == 0 && s[base + P_HP] < MAX_HP) {
+          s[base + P_HP] = apply_heal(s[base + P_HP], 35, MAX_HP)
+          s[koff + K_ACTIVE] = 0
+          emit_event(s, EV_PICKUP, nx / FP, ny / FP, p.truncI32())
+        }
+      }
+    }
+  }
+}
+
+fun step_players(s: &mut Array<I32, 1600>) {
+  val pc = clamp_i32(s[H_PLAYER_COUNT], 1, 4).truncU32().toU64()
+  val mode = s[H_MODE]
+  for (p in 0u64 until pc) {
+    step_one_player(s, p, mode)
+  }
+}
+
+fun step_one_bullet(s: &mut Array<I32, 1600>, i: U64, pc: U64, mode: I32) {
+  val off = BULLETS_BASE + i * BULLET_STRIDE
+  if (s[off + B_ACTIVE] == 0) { return }
+
+  val ttl = s[off + B_TTL] - 1
+  if (ttl <= 0) {
+    s[off + B_ACTIVE] = 0
+    return
+  }
+  s[off + B_TTL] = ttl
+
+  val nx = s[off + B_X] +% s[off + B_VX]
+  val ny = s[off + B_Y] +% s[off + B_VY]
+  val nx_px = nx / FP
+  val ny_px = ny / FP
+
+  if (nx_px < 4 || nx_px > ARENA_W_PX - 4 || ny_px < 4 || ny_px > ARENA_H_PX - 4 ||
+      point_in_obstacles(s, nx_px, ny_px, BULLET_RADIUS_PX)) {
+    s[off + B_ACTIVE] = 0
+    emit_event(s, EV_HIT, nx_px, ny_px, -1)
+    return
+  }
+
+  s[off + B_X] = nx
+  s[off + B_Y] = ny
+
+  val owner = s[off + B_OWNER]
+  val dmg = s[off + B_DMG]
+
+  // Hit players (PvP: any other player; Co-op: only enemy bullets hit players)
+  if (mode == 0 || owner < 0) {
+    for (p in 0u64 until pc) {
+      val pbase = PLAYERS_BASE + p * PLAYER_STRIDE
+      if (owner != p.truncI32() &&
+          s[pbase + P_ACTIVE] == 1 &&
+          s[pbase + P_ALIVE] == 1 &&
+          s[pbase + P_INVULN] == 0) {
+        val dx = nx_px - (s[pbase + P_X] / FP)
+        val dy = ny_px - (s[pbase + P_Y] / FP)
+        val rsum = PLAYER_RADIUS_PX + BULLET_RADIUS_PX
+        if (dx * dx + dy * dy <= rsum * rsum) {
+          val new_hp = apply_damage(s[pbase + P_HP], dmg)
+          s[pbase + P_HP] = new_hp
+          s[off + B_ACTIVE] = 0
+          if (new_hp == 0) {
+            s[pbase + P_ALIVE] = 0
+            s[pbase + P_DEATHS] = s[pbase + P_DEATHS] + 1
+            s[pbase + P_RESPAWN] = 120
+            emit_event(s, EV_KILL, s[pbase + P_X] / FP, s[pbase + P_Y] / FP, p.truncI32())
+            if (owner >= 0 && owner < 4) {
+              val obase = PLAYERS_BASE + owner.truncU32().toU64() * PLAYER_STRIDE
+              s[obase + P_KILLS] = s[obase + P_KILLS] + 1
+              if (mode == 0 && s[obase + P_KILLS] >= s[H_PVP_TARGET]) {
+                s[H_MATCH_OVER] = 1
+                s[H_WINNER_ID] = owner
+                emit_event(s, EV_MATCH_OVER, ARENA_W_PX / 2, ARENA_H_PX / 2, owner)
+              }
+            }
+          } else {
+            emit_event(s, EV_HIT, nx_px, ny_px, p.truncI32())
+          }
+          return
+        }
+      }
+    }
+  }
+
+  // Hit enemies (Co-op: player bullets hit enemies)
+  if (mode == 1 && owner >= 0) {
+    for (e in 0u64 until MAX_ENEMIES) {
+      val eoff = ENEMIES_BASE + e * ENEMY_STRIDE
+      if (s[eoff + E_ACTIVE] == 1) {
+        val dx = nx_px - (s[eoff + E_X] / FP)
+        val dy = ny_px - (s[eoff + E_Y] / FP)
+        val er: I32 = if (s[eoff + E_KIND] == 2) { 21 } else { ENEMY_RADIUS_PX }
+        val rsum = er + BULLET_RADIUS_PX
+        if (dx * dx + dy * dy <= rsum * rsum) {
+          val new_hp = apply_damage(s[eoff + E_HP], dmg)
+          s[eoff + E_HP] = new_hp
+          s[off + B_ACTIVE] = 0
+          if (new_hp == 0) {
+            s[eoff + E_ACTIVE] = 0
+            val pts: I32 = if (s[eoff + E_KIND] == 2) { 30 } else if (s[eoff + E_KIND] == 1) { 20 } else { 10 }
+            s[H_TEAM_SCORE] = s[H_TEAM_SCORE] + pts
+            if (owner >= 0 && owner < 4) {
+              val obase = PLAYERS_BASE + owner.truncU32().toU64() * PLAYER_STRIDE
+              s[obase + P_KILLS] = s[obase + P_KILLS] + 1
+            }
+            emit_event(s, EV_KILL, s[eoff + E_X] / FP, s[eoff + E_Y] / FP, 10 + s[eoff + E_KIND])
+            if ((next_rng(s) % 5u32) == 0u32) {
+              spawn_pickup(s, 0, s[eoff + E_X], s[eoff + E_Y])
+            }
+          } else {
+            emit_event(s, EV_HIT, nx_px, ny_px, 10)
+          }
+          return
+        }
+      }
+    }
+  }
+}
+
+fun step_bullets(s: &mut Array<I32, 1600>) {
+  val pc = clamp_i32(s[H_PLAYER_COUNT], 1, 4).truncU32().toU64()
+  val mode = s[H_MODE]
+  for (i in 0u64 until MAX_BULLETS) {
+    step_one_bullet(s, i, pc, mode)
+  }
+}
+
+fun step_one_enemy(s: &mut Array<I32, 1600>, e: U64, pc: U64) {
+  val off = ENEMIES_BASE + e * ENEMY_STRIDE
+  if (s[off + E_ACTIVE] == 0) { return }
+
+  val ex = s[off + E_X]
+  val ey = s[off + E_Y]
+  val kind = s[off + E_KIND]
+
+  var target_x: I32 = ARENA_W / 2
+  var target_y: I32 = ARENA_H / 2
+  var best_d2: I64 = 9223372036854775000i64
+  var found = false
+  for (p in 0u64 until pc) {
+    val pbase = PLAYERS_BASE + p * PLAYER_STRIDE
+    if (s[pbase + P_ACTIVE] == 1 && s[pbase + P_ALIVE] == 1) {
+      val dx = ((s[pbase + P_X] - ex) / FP).toI64()
+      val dy = ((s[pbase + P_Y] - ey) / FP).toI64()
+      val d2 = dx * dx + dy * dy
+      if (d2 < best_d2) {
+        best_d2 = d2
+        target_x = s[pbase + P_X]
+        target_y = s[pbase + P_Y]
+        found = true
+      }
+    }
+  }
+  if (!found) { return }
+
+  val dx = (target_x - ex) / 256
+  val dy = (target_y - ey) / 256
+  val d2 = dx.toI64() * dx.toI64() + dy.toI64() * dy.toI64()
+  val dist = isqrt64(d2.truncU64()).truncI64()
+
+  var spd: I32 = 2 * FP + 16384
+  if (kind == 1) { spd = 1 * FP + 39321 }
+  if (kind == 2) { spd = 1 * FP + 26214 }
+
+  var vx: I32 = 0
+  var vy: I32 = 0
+  if (dist > 0i64) {
+    val keep_dist: I64 = if (kind == 1) { 46080i64 } else { 0i64 }
+    if (dist > keep_dist) {
+      vx = ((dx.toI64() * spd.toI64()) / dist).truncI32()
+      vy = ((dy.toI64() * spd.toI64()) / dist).truncI32()
+    }
+  }
+
+  val rad: I32 = if (kind == 2) { 21 } else { ENEMY_RADIUS_PX }
+  val packed = resolve_circle_obstacles(s, ex +% vx, ey +% vy, rad)
+  val nx = ((packed >> 32u64) & 4294967295u64).truncI32()
+  val ny = (packed & 4294967295u64).truncI32()
+  s[off + E_X] = nx
+  s[off + E_Y] = ny
+  s[off + E_VX] = vx
+  s[off + E_VY] = vy
+
+  if (kind == 1 && dist > 0i64) {
+    val cd = s[off + E_CD] - 1
+    if (cd <= 0) {
+      val bspd: I32 = 6 * FP
+      val bvx = ((dx.toI64() * bspd.toI64()) / dist).truncI32()
+      val bvy = ((dy.toI64() * bspd.toI64()) / dist).truncI32()
+      spawn_bullet(s, -1, nx, ny, bvx, bvy, 110, 14)
+      s[off + E_CD] = 75
+      emit_event(s, EV_ENEMY_SHOOT, nx / FP, ny / FP, 1)
+    } else {
+      s[off + E_CD] = cd
+    }
+  }
+
+  for (p in 0u64 until pc) {
+    val pbase = PLAYERS_BASE + p * PLAYER_STRIDE
+    if (s[pbase + P_ACTIVE] == 1 &&
+        s[pbase + P_ALIVE] == 1 &&
+        s[pbase + P_INVULN] == 0) {
+      val pdx = (nx - s[pbase + P_X]) / FP
+      val pdy = (ny - s[pbase + P_Y]) / FP
+      val rsum = rad + PLAYER_RADIUS_PX
+      if (pdx * pdx + pdy * pdy <= rsum * rsum) {
+        val cdmg: I32 = if (kind == 2) { 28 } else { 18 }
+        val new_hp = apply_damage(s[pbase + P_HP], cdmg)
+        s[pbase + P_HP] = new_hp
+        s[pbase + P_INVULN] = 35
+        if (new_hp == 0) {
+          s[pbase + P_ALIVE] = 0
+          s[pbase + P_DEATHS] = s[pbase + P_DEATHS] + 1
+          emit_event(s, EV_KILL, s[pbase + P_X] / FP, s[pbase + P_Y] / FP, p.truncI32())
+        } else {
+          emit_event(s, EV_HIT, s[pbase + P_X] / FP, s[pbase + P_Y] / FP, p.truncI32())
+        }
+      }
+    }
+  }
+}
+
+fun step_coop_enemies(s: &mut Array<I32, 1600>) {
+  val pc = clamp_i32(s[H_PLAYER_COUNT], 1, 4).truncU32().toU64()
+  val wave = s[H_WAVE]
+
+  var alive_players: I32 = 0
+  for (p in 0u64 until pc) {
+    val pbase = PLAYERS_BASE + p * PLAYER_STRIDE
+    if (s[pbase + P_ACTIVE] == 1 && s[pbase + P_ALIVE] == 1) {
+      alive_players = alive_players + 1
+    }
+  }
+  if (alive_players == 0) {
+    s[H_MATCH_OVER] = 1
+    s[H_WINNER_ID] = -1
+    emit_event(s, EV_MATCH_OVER, ARENA_W_PX / 2, ARENA_H_PX / 2, -1)
+    return
+  }
+
+  var active_enemies: I32 = 0
+  for (e in 0u64 until MAX_ENEMIES) {
+    if (s[ENEMIES_BASE + e * ENEMY_STRIDE + E_ACTIVE] == 1) {
+      active_enemies = active_enemies + 1
+    }
+  }
+
+  if (s[H_ENEMIES_LEFT] > 0) {
+    val wt = s[H_WAVE_TIMER] - 1
+    if (wt <= 0 && active_enemies < 24) {
+      spawn_enemy(s, wave)
+      s[H_ENEMIES_LEFT] = s[H_ENEMIES_LEFT] - 1
+      s[H_WAVE_TIMER] = clamp_i32(48 - wave * 3, 14, 48)
+    } else {
+      s[H_WAVE_TIMER] = if (wt < 0) { 0 } else { wt }
+    }
+  } else if (active_enemies == 0) {
+    val next_wave = wave + 1
+    s[H_WAVE] = next_wave
+    s[H_ENEMIES_LEFT] = 5 + next_wave * 3 + pc.truncI32() * 2
+    s[H_WAVE_TIMER] = 90
+    emit_event(s, EV_WAVE, ARENA_W_PX / 2, ARENA_H_PX / 2, next_wave)
+    for (p in 0u64 until pc) {
+      val pbase = PLAYERS_BASE + p * PLAYER_STRIDE
+      if (s[pbase + P_ALIVE] == 0) {
+        val kills = s[pbase + P_KILLS]
+        val deaths = s[pbase + P_DEATHS]
+        spawn_player(s, p)
+        s[pbase + P_KILLS] = kills
+        s[pbase + P_DEATHS] = deaths
+      } else {
+        s[pbase + P_HP] = apply_heal(s[pbase + P_HP], 25, MAX_HP)
+      }
+    }
+  }
+
+  for (e in 0u64 until MAX_ENEMIES) {
+    step_one_enemy(s, e, pc)
+  }
+}
+
+export fun step(s: &mut Array<I32, 1600>): U32 {
+  s[H_EVENT_COUNT] = 0
+  if (s[H_MATCH_OVER] == 1) {
+    return s[H_STATE_HASH].truncU32()
+  }
+
+  s[H_TICK] = s[H_TICK] +% 1
+  s[H_MATCH_TICKS] = s[H_MATCH_TICKS] +% 1
+
+  if (s[H_MODE] == 0 && (s[H_TICK] % 600) == 0) {
+    val side = next_rng(s) % 2u32
+    if (side == 0u32) {
+      spawn_pickup(s, 0, 480 * FP, 76 * FP)
+    } else {
+      spawn_pickup(s, 0, 480 * FP, (ARENA_H_PX - 76) * FP)
+    }
+  }
+
+  step_players(s)
+  step_bullets(s)
+  if (s[H_MODE] == 1) {
+    step_coop_enemies(s)
+  }
+
+  val h = state_hash(s)
+  s[H_STATE_HASH] = h.truncI32()
+  h
+}
+
+// ---------------------------------------------------------------------------
+// Formal Laws (Verified via `clever test` / `clever laws`)
+// ---------------------------------------------------------------------------
+
+fun step_deterministic_check(seed: U32, keys0: I32, keys1: I32): Bool {
+  var a: Array<I32, 1600> = [0; 1600]
+  var b: Array<I32, 1600> = [0; 1600]
+  init_game(a, seed, 0, 2)
+  init_game(b, seed, 0, 2)
+  set_input(a, 0, keys0, 500, 300)
+  set_input(a, 1, keys1, 200, 200)
+  set_input(b, 0, keys0, 500, 300)
+  set_input(b, 1, keys1, 200, 200)
+  val ha = step(a)
+  val hb = step(b)
+  ha == hb
+}
+
+fun rollback_roundtrip_check(seed: U32, keys0: I32, keys1: I32): Bool {
+  var live: Array<I32, 1600> = [0; 1600]
+  var snap: Array<I32, 1600> = [0; 1600]
+  init_game(live, seed, 1, 2)
+  for (i in 0u64 until 1600u64) { snap[i] = live[i] }
+  set_input(live, 0, keys0, 480, 320)
+  set_input(live, 1, 0, 480, 320)
+  val _h_pred = step(live)
+  for (i in 0u64 until 1600u64) { live[i] = snap[i] }
+  set_input(live, 0, keys0, 480, 320)
+  set_input(live, 1, keys1, 480, 320)
+  val h_rolled = step(live)
+  var ref_s: Array<I32, 1600> = [0; 1600]
+  init_game(ref_s, seed, 1, 2)
+  set_input(ref_s, 0, keys0, 480, 320)
+  set_input(ref_s, 1, keys1, 480, 320)
+  val h_ref = step(ref_s)
+  h_rolled == h_ref
+}
+
+law clamp_in_bounds(v: I32, lo: I32, hi: I32):
+  if (lo <= hi) { clamp_i32(v, lo, hi) >= lo && clamp_i32(v, lo, hi) <= hi } else { true }
+
+law hp_never_underflows(hp: I32, dmg: I32):
+  if (hp >= 0 && hp <= 100 && dmg >= 0) {
+    apply_damage(hp, dmg) >= 0 && apply_damage(hp, dmg) <= hp
+  } else { true }
+
+law heal_never_overflows(hp: I32, amt: I32):
+  if (hp >= 0 && hp <= 100 && amt >= 0) {
+    apply_heal(hp, amt, 100) >= hp && apply_heal(hp, amt, 100) <= 100
+  } else { true }
+
+law rng_never_zero(seed: U32):
+  xorshift32(seed) != 0u32
+
+law isqrt_sound(n: U32):
+  isqrt64(n.toU64()) * isqrt64(n.toU64()) <= n.toU64() &&
+    (isqrt64(n.toU64()) + 1u64) * (isqrt64(n.toU64()) + 1u64) > n.toU64()
+
+law step_deterministic(seed: U32, keys0: I32, keys1: I32):
+  step_deterministic_check(seed, keys0, keys1)
+
+law rollback_roundtrip(seed: U32, keys0: I32, keys1: I32):
+  rollback_roundtrip_check(seed, keys0, keys1)

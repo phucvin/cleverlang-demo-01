@@ -1,0 +1,12 @@
+# Generated C11 fallback artifacts (rebuilt via ./build.sh)
+build/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Local env / secrets
+.env
+.env.*
